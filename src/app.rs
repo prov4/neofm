@@ -136,6 +136,61 @@ fn system_opener() -> &'static str {
 }
 
 /// Copy text to the system clipboard using whatever helper is installed.
+#[derive(Clone, Debug)]
+struct Settings {
+    theme: ThemeName,
+    show_hidden: bool,
+    sort: Sort,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeName::Nvim,
+            show_hidden: false,
+            sort: Sort::default(),
+        }
+    }
+}
+
+fn parse_bool(value: &str) -> bool {
+    matches!(value.trim(), "1" | "true" | "yes" | "on")
+        || value.trim().eq_ignore_ascii_case("true")
+}
+
+fn load_settings(path: &Path) -> Settings {
+    let mut settings = Settings::default();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return settings;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "theme" => {
+                if let Some(theme) = ThemeName::parse(value) {
+                    settings.theme = theme;
+                }
+            }
+            "show_hidden" => settings.show_hidden = parse_bool(value),
+            "sort" => {
+                if let Some(key) = value.chars().next().and_then(SortKey::from_char) {
+                    settings.sort.key = key;
+                }
+            }
+            "sort_reverse" => settings.sort.reverse = parse_bool(value),
+            _ => {}
+        }
+    }
+    settings
+}
+
 fn copy_to_clipboard(text: &str) -> bool {
     use std::io::Write;
 
@@ -208,19 +263,23 @@ pub struct App {
     pub pending_external: Option<ExternalAction>,
     pub run_target: Option<PathBuf>,
     pub path_clipboard: Option<String>,
+    pub config_path: PathBuf,
 }
 
 impl App {
     pub fn new() -> Result<Self> {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
-        let sort = Sort::default();
-        let show_hidden = false;
         let config_dir = dirs::data_local_dir()
             .unwrap_or_else(|| home.clone())
             .join("neofm");
         let trash_dir = config_dir.join("trash");
+        let config_path = config_dir.join("config");
         let _ = std::fs::create_dir_all(&config_dir);
+
+        let settings = load_settings(&config_path);
+        let sort = settings.sort;
+        let show_hidden = settings.show_hidden;
 
         let panes = [
             Pane::new(0, cwd, sort, show_hidden),
@@ -239,7 +298,7 @@ impl App {
             cmd_idx: 0,
             message: Some(("Welcome to neofm — press K or type :help".into(), MsgKind::Info)),
             marks: HashMap::new(),
-            theme: Theme::default(),
+            theme: Theme::get(settings.theme),
             sort,
             show_hidden,
             undo_stack: Vec::new(),
@@ -269,6 +328,7 @@ impl App {
             pending_external: None,
             run_target: None,
             path_clipboard: None,
+            config_path,
         })
     }
 
@@ -791,7 +851,9 @@ impl App {
         match result {
             Ok(n) => {
                 self.clipboard.paths.clear();
-                self.refresh_active();
+                // The source pane may be different from the destination (e.g. cc on
+                // the left pane, p on the right), so refresh every pane/tab.
+                self.refresh_all();
                 self.msg(
                     format!("{} {n} item(s) (u to undo)", if cut { "Moved" } else { "Copied" }),
                     MsgKind::Success,
@@ -1197,6 +1259,7 @@ impl App {
                 tab.reload();
             }
         }
+        self.save_settings();
         self.msg(
             format!("Hidden files {}", if self.show_hidden { "shown" } else { "hidden" }),
             MsgKind::Info,
@@ -1209,6 +1272,7 @@ impl App {
 
     fn set_theme(&mut self, name: ThemeName) {
         self.theme = Theme::get(name);
+        self.save_settings();
         self.msg(format!("Theme: {}", name.label()), MsgKind::Success);
     }
 
@@ -1218,6 +1282,7 @@ impl App {
                 tab.set_sort(self.sort);
             }
         }
+        self.save_settings();
         self.msg(
             format!(
                 "Sort: {} ({})",
@@ -1300,16 +1365,23 @@ impl App {
         self.input_pos = self.input.len();
     }
 
+    fn save_settings(&self) {
+        let text = format!(
+            "# neofm settings\ntheme={}\nshow_hidden={}\nsort={}\nsort_reverse={}\n",
+            self.theme.name.label(),
+            self.show_hidden,
+            self.sort.key.label(),
+            self.sort.reverse,
+        );
+        let _ = std::fs::write(&self.config_path, text);
+    }
+
     fn msg(&mut self, text: impl Into<String>, kind: MsgKind) {
         self.message = Some((text.into(), kind));
     }
 
     fn clear_message(&mut self) {
         self.message = None;
-    }
-
-    fn refresh_active(&mut self) {
-        self.panes[self.active].tab_mut().reload();
     }
 
     fn refresh_all(&mut self) {
@@ -1361,7 +1433,7 @@ impl App {
                 let path = self.expand_path(arg, &cwd);
                 match ops::create_path(&path, true, &mut self.undo_stack) {
                     Ok(()) => {
-                        self.refresh_active();
+                        self.refresh_all();
                         self.msg(format!("Created directory {}", path.display()), MsgKind::Success);
                     }
                     Err(e) => self.msg(format!("mkdir failed: {e}"), MsgKind::Error),
@@ -1371,7 +1443,7 @@ impl App {
                 let path = self.expand_path(arg, &cwd);
                 match ops::create_path(&path, false, &mut self.undo_stack) {
                     Ok(()) => {
-                        self.refresh_active();
+                        self.refresh_all();
                         self.msg(format!("Created {}", path.display()), MsgKind::Success);
                     }
                     Err(e) => self.msg(format!("touch failed: {e}"), MsgKind::Error),
@@ -1385,7 +1457,7 @@ impl App {
                 let to = self.expand_path(arg, &from.parent().unwrap_or(&cwd).to_path_buf());
                 match ops::rename_path(&from, &to, &mut self.undo_stack) {
                     Ok(()) => {
-                        self.refresh_active();
+                        self.refresh_all();
                         self.msg(format!("Renamed to {}", to.display()), MsgKind::Success);
                     }
                     Err(e) => self.msg(format!("Rename failed: {e}"), MsgKind::Error),
@@ -1548,5 +1620,60 @@ impl App {
         } else {
             cwd.join(path)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("neofm-{tag}-{nanos}"));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn cut_and_paste_refreshes_source_pane() {
+        let root = temp_root("cross-pane");
+        let left = root.join("left");
+        let right = root.join("right");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::create_dir(&right).unwrap();
+        let file = left.join("note.txt");
+        std::fs::write(&file, "hello").unwrap();
+
+        let mut app = App::new().unwrap();
+        app.panes[0].tab_mut().set_cwd(left.clone());
+        app.panes[1].tab_mut().set_cwd(right.clone());
+        app.active = 1; // paste on the right, like the reported scenario
+        app.clipboard = Clipboard {
+            paths: vec![file.clone()],
+            cut: true,
+        };
+
+        app.paste(false);
+
+        assert!(!file.exists(), "file should be gone from the source dir");
+        assert!(right.join("note.txt").exists(), "file should be in the target dir");
+        assert!(
+            app.panes[0]
+                .tab()
+                .entries
+                .iter()
+                .all(|e| e.name != "note.txt"),
+            "source pane must be refreshed after a cross-pane cut/paste"
+        );
+        assert!(
+            app.panes[1].tab().entries.iter().any(|e| e.name == "note.txt"),
+            "target pane must show the pasted file"
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

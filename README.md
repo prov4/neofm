@@ -89,6 +89,23 @@ the file path), and `:open [command]` (system default, or a custom command).
 `:run` is also reachable from the `o` menu as "Custom command...". Interactive
 commands suspend the TUI, run in the terminal, then restore it.
 
+## Settings
+
+Theme, hidden-file visibility, and sort order are saved automatically and
+restored on the next launch. The settings file lives at
+`<data dir>/neofm/config` (`~/Library/Application Support/neofm/config` on
+macOS, `~/.local/share/neofm/config` on Linux) and looks like:
+
+```ini
+theme=nord
+show_hidden=false
+sort=name
+sort_reverse=false
+```
+
+You can edit it by hand too; `T`, `.`, and `s` rewrite it when you change those
+settings in the app.
+
 ## Design
 
 - `src/fs.rs` — directory reading, file metadata, human-readable size/date.
