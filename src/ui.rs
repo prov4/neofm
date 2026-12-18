@@ -10,6 +10,11 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    if let Some(session) = &app.lazygit {
+        let area = crate::lazygit::embedded_area(f.area().width, f.area().height);
+        session.draw(f, area);
+        return;
+    }
     let theme = app.theme;
     let search = app.search_query.clone();
     let chunks = Layout::default()
@@ -466,6 +471,7 @@ fn draw_help(f: &mut Frame, theme: Theme) {
         ("a / A", "create file / directory"),
         ("R", "rename"),
         (":filter text", "filter entries"),
+        ("gl / :lg / <C-g>", "lazygit inside neofm (80% of screen)"),
         ("q / :q", "quit"),
         ("K / :help", "this help"),
     ];

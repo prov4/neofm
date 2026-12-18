@@ -71,6 +71,7 @@ Press <kbd>K</kbd> (or `:help`) inside the app for the full in-app cheat sheet.
 | `T` | cycle themes (nvim, nord, dracula, gruvbox, solarized) |
 | `a` / `A` | create file / directory |
 | `R` | rename |
+| `gl`, `:lg`, `<C-g>` | open lazygit inside neofm (80% of the screen) |
 | `q`, `:q` | quit |
 
 Mouse: click to select, double-click to open, scroll wheel to move, shift-click

@@ -1,5 +1,6 @@
 mod app;
 mod fs;
+mod lazygit;
 mod ops;
 mod pane;
 mod theme;

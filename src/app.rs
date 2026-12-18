@@ -1,3 +1,4 @@
+use crate::lazygit;
 use crate::ops;
 use crate::pane::{Pane, Sort, SortKey};
 use crate::theme::{Theme, ThemeName};
@@ -264,6 +265,7 @@ pub struct App {
     pub run_target: Option<PathBuf>,
     pub path_clipboard: Option<String>,
     pub config_path: PathBuf,
+    pub lazygit: Option<lazygit::Session>,
 }
 
 impl App {
@@ -329,6 +331,7 @@ impl App {
             run_target: None,
             path_clipboard: None,
             config_path,
+            lazygit: None,
         })
     }
 
@@ -336,15 +339,40 @@ impl App {
         let tick = Duration::from_millis(80);
         terminal.clear()?;
         while !self.should_quit {
+            if let Some(session) = self.lazygit.as_mut() {
+                if !session.pump() {
+                    self.close_lazygit();
+                }
+            }
             terminal.draw(|f| ui::draw(f, self))?;
             if !poll(tick)? {
                 continue;
             }
             match read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
-                Event::Mouse(mouse) => self.on_mouse(mouse),
-                Event::Resize(_, _) => {}
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if let Some(session) = self.lazygit.as_mut() {
+                        if session.send_key(key).is_err() {
+                            self.close_lazygit();
+                        }
+                    } else {
+                        self.on_key(key);
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    if self.lazygit.is_none() {
+                        self.on_mouse(mouse);
+                    }
+                }
+                Event::Resize(width, height) => {
+                    if let Some(session) = self.lazygit.as_mut() {
+                        let area = lazygit::embedded_area(width, height);
+                        session.resize(area.height, area.width);
+                    }
+                }
                 _ => {}
+            }
+            if self.lazygit.is_some() {
+                continue;
             }
             if let Some(action) = self.pending_external.take() {
                 self.execute_external(terminal, action)?;
@@ -435,6 +463,10 @@ impl App {
                     self.do_redo();
                     return;
                 }
+                KeyCode::Char('g') => {
+                    self.open_lazygit();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -469,6 +501,7 @@ impl App {
                     self.panes[self.active].prev_tab();
                     self.clear_message();
                 }
+                KeyCode::Char('l') => self.open_lazygit(),
                 _ => {}
             }
             return;
@@ -1344,6 +1377,33 @@ impl App {
         self.mode = Mode::Help;
     }
 
+    /// Open lazygit inside neofm, rooted at the active pane's directory.
+    fn open_lazygit(&mut self) {
+        if self.lazygit.is_some() {
+            return;
+        }
+        if !command_exists("lazygit") {
+            self.msg("lazygit not found on PATH", MsgKind::Error);
+            return;
+        }
+        let cwd = self.panes[self.active].tab().cwd.clone();
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let area = lazygit::embedded_area(width, height);
+        match lazygit::Session::spawn(area.height, area.width, &cwd) {
+            Ok(session) => {
+                self.lazygit = Some(session);
+                self.clear_message();
+            }
+            Err(e) => self.msg(format!("cannot start lazygit: {e}"), MsgKind::Error),
+        }
+    }
+
+    fn close_lazygit(&mut self) {
+        self.lazygit = None;
+        self.refresh_all();
+        self.clear_message();
+    }
+
     fn begin_command(&mut self, prefix: &str) {
         self.input = prefix.chars().collect();
         self.input_pos = self.input.len();
@@ -1548,6 +1608,7 @@ impl App {
                 }
             }
             "help" | "h" => self.open_help(),
+            "lg" | "lazygit" => self.open_lazygit(),
             "open" => {
                 if arg.is_empty() {
                     self.open_current();
