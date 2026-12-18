@@ -1,1 +1,0 @@
-/Users/josip/Documents/X/joz/neofm/target/release/neofm: /Users/josip/Documents/X/joz/neofm/src/app.rs /Users/josip/Documents/X/joz/neofm/src/fs.rs /Users/josip/Documents/X/joz/neofm/src/main.rs /Users/josip/Documents/X/joz/neofm/src/ops.rs /Users/josip/Documents/X/joz/neofm/src/pane.rs /Users/josip/Documents/X/joz/neofm/src/theme.rs /Users/josip/Documents/X/joz/neofm/src/ui.rs
