@@ -1,4 +1,6 @@
-use crate::lazygit;
+use crate::embed;
+use crate::fuzzy;
+use crate::git;
 use crate::ops;
 use crate::pane::{Pane, Sort, SortKey};
 use crate::theme::{Theme, ThemeName};
@@ -265,7 +267,11 @@ pub struct App {
     pub run_target: Option<PathBuf>,
     pub path_clipboard: Option<String>,
     pub config_path: PathBuf,
-    pub lazygit: Option<lazygit::Session>,
+    pub lazygit: Option<embed::Session>,
+    pub picker: Option<fuzzy::Picker>,
+    pub git_repo: Option<git::Repo>,
+    pub git_path: Option<PathBuf>,
+    pub git_checked_at: Option<Instant>,
 }
 
 impl App {
@@ -332,6 +338,10 @@ impl App {
             path_clipboard: None,
             config_path,
             lazygit: None,
+            picker: None,
+            git_repo: None,
+            git_path: None,
+            git_checked_at: None,
         })
     }
 
@@ -339,9 +349,36 @@ impl App {
         let tick = Duration::from_millis(80);
         terminal.clear()?;
         while !self.should_quit {
+            let mut picker_done = false;
             if let Some(session) = self.lazygit.as_mut() {
                 if !session.pump() {
                     self.close_lazygit();
+                }
+            } else if let Some(picker) = self.picker.as_mut() {
+                if !picker.session.pump() {
+                    picker_done = true;
+                }
+            }
+            if picker_done {
+                self.finish_picker();
+            }
+            let cwd = self.panes[self.active].tab().cwd.clone();
+            let stale = self.git_path.as_ref() != Some(&cwd)
+                || self
+                    .git_checked_at
+                    .map(|at| at.elapsed() > Duration::from_secs(2))
+                    .unwrap_or(true);
+            if stale {
+                self.git_repo = git::repo_for(&cwd);
+                self.git_path = Some(cwd);
+                self.git_checked_at = Some(Instant::now());
+            }
+            // Run queued external commands here, before `poll` can `continue`:
+            // picker selections are produced by the pump above, not by a key event.
+            if self.lazygit.is_none() && self.picker.is_none() {
+                if let Some(action) = self.pending_external.take() {
+                    self.execute_external(terminal, action)?;
+                    terminal.clear()?;
                 }
             }
             terminal.draw(|f| ui::draw(f, self))?;
@@ -354,29 +391,31 @@ impl App {
                         if session.send_key(key).is_err() {
                             self.close_lazygit();
                         }
+                    } else if let Some(picker) = self.picker.as_mut() {
+                        if picker.session.send_key(key).is_err() {
+                            picker_done = true;
+                        }
                     } else {
                         self.on_key(key);
                     }
                 }
                 Event::Mouse(mouse) => {
-                    if self.lazygit.is_none() {
+                    if self.lazygit.is_none() && self.picker.is_none() {
                         self.on_mouse(mouse);
                     }
                 }
                 Event::Resize(width, height) => {
+                    let area = embed::embedded_area(width, height);
                     if let Some(session) = self.lazygit.as_mut() {
-                        let area = lazygit::embedded_area(width, height);
                         session.resize(area.height, area.width);
+                    } else if let Some(picker) = self.picker.as_mut() {
+                        picker.session.resize(area.height, area.width);
                     }
                 }
                 _ => {}
             }
-            if self.lazygit.is_some() {
-                continue;
-            }
-            if let Some(action) = self.pending_external.take() {
-                self.execute_external(terminal, action)?;
-                terminal.clear()?;
+            if picker_done {
+                self.finish_picker();
             }
         }
         Ok(())
@@ -512,6 +551,9 @@ impl App {
             KeyCode::Tab => self.toggle_active(),
             KeyCode::Enter | KeyCode::Char('l') => self.open_current(),
             KeyCode::Char('o') => self.open_with_menu(),
+            KeyCode::Char('x') => self.extract_current(),
+            KeyCode::Char('f') => self.open_fuzzy_find(),
+            KeyCode::Char('F') => self.begin_command("grep "),
             KeyCode::Char('h') | KeyCode::Char('-') => self.go_parent(),
             KeyCode::Char('j') => {
                 let n = self.take_count();
@@ -1379,7 +1421,7 @@ impl App {
 
     /// Open lazygit inside neofm, rooted at the active pane's directory.
     fn open_lazygit(&mut self) {
-        if self.lazygit.is_some() {
+        if self.lazygit.is_some() || self.picker.is_some() {
             return;
         }
         if !command_exists("lazygit") {
@@ -1388,8 +1430,19 @@ impl App {
         }
         let cwd = self.panes[self.active].tab().cwd.clone();
         let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
-        let area = lazygit::embedded_area(width, height);
-        match lazygit::Session::spawn(area.height, area.width, &cwd) {
+        let area = embed::embedded_area(width, height);
+        match embed::Session::spawn(
+            "lazygit",
+            &[],
+            area.height,
+            area.width,
+            &cwd,
+            None,
+            None,
+            &[],
+        )
+        .map(|s| s.with_hint("q: quit · returns to neofm"))
+        {
             Ok(session) => {
                 self.lazygit = Some(session);
                 self.clear_message();
@@ -1402,6 +1455,129 @@ impl App {
         self.lazygit = None;
         self.refresh_all();
         self.clear_message();
+    }
+
+    fn embedded_size() -> (u16, u16) {
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+        let area = embed::embedded_area(width, height);
+        (area.height, area.width)
+    }
+
+    /// Open an embedded fzf picker over the files in the active directory.
+    fn open_fuzzy_find(&mut self) {
+        if self.lazygit.is_some() || self.picker.is_some() {
+            return;
+        }
+        if !command_exists("fzf") {
+            self.msg("fzf not found on PATH", MsgKind::Error);
+            return;
+        }
+        let cwd = self.panes[self.active].tab().cwd.clone();
+        let (rows, cols) = Self::embedded_size();
+        match fuzzy::find_files(&cwd, rows, cols, self.show_hidden) {
+            Ok(picker) => {
+                self.picker = Some(picker);
+                self.clear_message();
+            }
+            Err(e) => self.msg(format!("fuzzy find: {e}"), MsgKind::Error),
+        }
+    }
+
+    /// Open an embedded rg+fzf picker for file contents.
+    fn open_grep(&mut self, pattern: &str) {
+        if self.lazygit.is_some() || self.picker.is_some() {
+            return;
+        }
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            self.begin_command("grep ");
+            return;
+        }
+        for tool in ["fzf", "rg"] {
+            if !command_exists(tool) {
+                self.msg(format!("{tool} not found on PATH"), MsgKind::Error);
+                return;
+            }
+        }
+        let cwd = self.panes[self.active].tab().cwd.clone();
+        let (rows, cols) = Self::embedded_size();
+        match fuzzy::grep_files(&cwd, pattern, rows, cols, self.show_hidden) {
+            Ok(picker) => {
+                self.picker = Some(picker);
+                self.clear_message();
+            }
+            Err(e) => self.msg(format!("grep: {e}"), MsgKind::Error),
+        }
+    }
+
+    /// Apply the selection from a finished fzf picker.
+    fn finish_picker(&mut self) {
+        let Some(picker) = self.picker.take() else {
+            return;
+        };
+        let Some(selection) = picker.selection() else {
+            self.clear_message();
+            self.refresh_all();
+            return;
+        };
+        match picker.kind {
+            fuzzy::Kind::Find => {
+                let path = if let Some(relative) = selection.strip_suffix('/') {
+                    picker.cwd.join(relative)
+                } else {
+                    picker.cwd.join(&selection)
+                };
+                if path.is_dir() {
+                    self.panes[self.active].tab_mut().set_cwd(path.clone());
+                    self.msg(format!("{}", path.display()), MsgKind::Info);
+                } else if path.is_file() {
+                    self.pending_external = Some(ExternalAction::System { path });
+                } else {
+                    self.msg(format!("Not found: {selection}"), MsgKind::Error);
+                }
+            }
+            fuzzy::Kind::Grep => {
+                let mut parts = selection.splitn(3, ':');
+                let file = parts.next().unwrap_or("").trim().to_string();
+                let line = parts.next().unwrap_or("").trim().to_string();
+                if file.is_empty() || line.parse::<usize>().is_err() {
+                    self.msg(format!("Cannot parse match: {selection}"), MsgKind::Error);
+                    return;
+                }
+                let path = PathBuf::from(&file);
+                let program = format!("{} +{}", editor_command(), line);
+                self.pending_external = Some(ExternalAction::Edit {
+                    path,
+                    program: Some(program),
+                });
+            }
+        }
+        self.refresh_all();
+    }
+
+    /// Extract the archive under the cursor into a new directory in the pane.
+    fn extract_current(&mut self) {
+        let tab = self.panes[self.active].tab();
+        let Some(archive) = tab.current_path() else {
+            self.msg("No entry under cursor", MsgKind::Error);
+            return;
+        };
+        if !ops::is_archive(&archive) {
+            self.msg(
+                "Not a supported archive (zip, tar, tgz, ...)",
+                MsgKind::Error,
+            );
+            return;
+        }
+        let cwd = tab.cwd.clone();
+        let dest = ops::unique_extract_dir(&ops::archive_stem(&archive), &cwd);
+        match ops::extract_archive(&archive, &dest) {
+            Ok(()) => {
+                self.refresh_all();
+                self.msg(format!("Extracted to {}", dest.display()), MsgKind::Success);
+            }
+            Err(e) => self.msg(format!("extract failed: {e}"), MsgKind::Error),
+        }
     }
 
     fn begin_command(&mut self, prefix: &str) {
@@ -1450,6 +1626,7 @@ impl App {
                 tab.reload();
             }
         }
+        self.git_checked_at = None;
     }
 
     // ------------------------------------------------------------------
@@ -1609,6 +1786,9 @@ impl App {
             }
             "help" | "h" => self.open_help(),
             "lg" | "lazygit" => self.open_lazygit(),
+            "extract" | "x" => self.extract_current(),
+            "fzf" | "find" => self.open_fuzzy_find(),
+            "grep" => self.open_grep(arg),
             "open" => {
                 if arg.is_empty() {
                     self.open_current();

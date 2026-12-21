@@ -1,12 +1,13 @@
-//! Embed an interactive `lazygit` session inside neofm.
+//! Embed an interactive terminal application inside neofm.
 //!
-//! lazygit is spawned on a pseudo terminal. Its output is fed through a small
-//! VT parser into an in-memory character grid, which ratatui draws into a
-//! centered rectangle covering roughly 80% of the screen. Keyboard events are
-//! encoded back into the PTY, so lazygit behaves exactly as it does normally —
-//! it just lives inside neofm instead of taking over the real terminal.
+//! A child process (lazygit, fzf, ...) is spawned on a pseudo terminal. Its
+//! output is fed through a small VT parser into an in-memory character grid,
+//! which ratatui draws into a centered rectangle covering roughly 80% of the
+//! screen. Keyboard events are encoded back into the PTY, so the application
+//! behaves exactly as it does normally — it just lives inside neofm instead of
+//! taking over the real terminal.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::Frame;
@@ -14,16 +15,24 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use vte::{Params, Parser, Perform};
 
-/// Rectangle used for the embedded lazygit view.
+/// Rectangle used for embedded terminal views.
 pub fn embedded_area(width: u16, height: u16) -> Rect {
-    let w = ((width as u32 * 80) / 100).clamp(24, width as u32) as u16;
-    let h = ((height as u32 * 80) / 100).clamp(6, height as u32) as u16;
+    let w = if width <= 24 {
+        width
+    } else {
+        ((width as u32 * 80) / 100).max(24).min(width as u32) as u16
+    };
+    let h = if height <= 6 {
+        height
+    } else {
+        ((height as u32 * 80) / 100).max(6).min(height as u32) as u16
+    };
     Rect {
         x: (width - w) / 2,
         y: (height - h) / 2,
@@ -491,7 +500,7 @@ impl Perform for Screen {
     }
 }
 
-/// A running embedded lazygit session.
+/// A running embedded terminal session.
 pub struct Session {
     master: RawFd,
     pid: libc::pid_t,
@@ -501,11 +510,25 @@ pub struct Session {
     screen: Screen,
     rows: u16,
     cols: u16,
+    pub hint: String,
 }
 
 impl Session {
-    /// Spawn `lazygit` on a PTY sized to the embedded rectangle.
-    pub fn spawn(rows: u16, cols: u16, dir: &Path) -> Result<Self> {
+    /// Spawn a program on a PTY sized to the embedded rectangle.
+    ///
+    /// `stdin`/`stdout` are optional file redirections (used by fzf to read its
+    /// candidates and write the selection); the UI still uses the PTY through
+    /// `/dev/tty`.
+    pub fn spawn(
+        program: &str,
+        args: &[&str],
+        rows: u16,
+        cols: u16,
+        dir: &Path,
+        stdin: Option<&Path>,
+        stdout: Option<&Path>,
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
         let mut winsize = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -532,7 +555,36 @@ impl Session {
 
         let cwd = CString::new(dir.as_os_str().as_bytes())
             .map_err(|_| anyhow!("invalid working directory"))?;
-        // Some launch contexts provide no usable TERM; lazygit refuses to run there.
+        let prog = CString::new(program)
+            .map_err(|_| anyhow!("invalid program name"))?;
+        let arg_strings: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(*a).map_err(|_| anyhow!("invalid argument")))
+            .collect::<Result<_>>()?;
+        let mut argv: Vec<*const libc::c_char> = vec![prog.as_ptr()];
+        argv.extend(arg_strings.iter().map(|a| a.as_ptr()));
+        argv.push(std::ptr::null());
+        let env_vars: Vec<(CString, CString)> = env
+            .iter()
+            .map(|(k, v)| Ok((CString::new(*k)?, CString::new(*v)?)))
+            .collect::<Result<_>>()?;
+
+        let input = match stdin {
+            Some(path) => Some(
+                File::open(path)
+                    .with_context(|| format!("cannot read {}", path.display()))?,
+            ),
+            None => None,
+        };
+        let output = match stdout {
+            Some(path) => Some(
+                File::create(path)
+                    .with_context(|| format!("cannot write {}", path.display()))?,
+            ),
+            None => None,
+        };
+
+        // Some launch contexts provide no usable TERM; TUI apps refuse to run there.
         let term_key = CString::new("TERM").unwrap();
         let term_value = CString::new("xterm-256color").unwrap();
         let set_term = std::env::var("TERM")
@@ -554,6 +606,12 @@ impl Session {
                 libc::dup2(slave, 0);
                 libc::dup2(slave, 1);
                 libc::dup2(slave, 2);
+                if let Some(ref file) = input {
+                    libc::dup2(file.as_raw_fd(), 0);
+                }
+                if let Some(ref file) = output {
+                    libc::dup2(file.as_raw_fd(), 1);
+                }
                 if slave > 2 {
                     libc::close(slave);
                 }
@@ -562,9 +620,10 @@ impl Session {
                 if set_term {
                     libc::setenv(term_key.as_ptr(), term_value.as_ptr(), 1);
                 }
-                let program = CString::new("lazygit").unwrap();
-                let args = [program.as_ptr(), std::ptr::null()];
-                libc::execvp(program.as_ptr(), args.as_ptr());
+                for (key, value) in &env_vars {
+                    libc::setenv(key.as_ptr(), value.as_ptr(), 1);
+                }
+                libc::execvp(prog.as_ptr(), argv.as_ptr());
                 libc::_exit(127);
             }
         }
@@ -608,7 +667,13 @@ impl Session {
             screen,
             rows,
             cols,
+            hint: String::new(),
         })
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = hint.into();
+        self
     }
 
     /// Drain pending PTY output. Returns `false` when lazygit has exited.
@@ -673,7 +738,7 @@ impl Session {
             }
         }
         if full.height > 0 {
-            let hint = " lazygit  ·  press q inside lazygit to return to neofm ";
+            let hint = format!(" {} ", self.hint);
             let start = full.x + full.width.saturating_sub(hint.chars().count() as u16) / 2;
             let hint_style = Style::default().fg(Color::DarkGray);
             for (i, ch) in hint.chars().enumerate() {

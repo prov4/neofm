@@ -11,8 +11,13 @@ use unicode_width::UnicodeWidthStr;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some(session) = &app.lazygit {
-        let area = crate::lazygit::embedded_area(f.area().width, f.area().height);
+        let area = crate::embed::embedded_area(f.area().width, f.area().height);
         session.draw(f, area);
+        return;
+    }
+    if let Some(picker) = &app.picker {
+        let area = crate::embed::embedded_area(f.area().width, f.area().height);
+        picker.session.draw(f, area);
         return;
     }
     let theme = app.theme;
@@ -470,6 +475,9 @@ fn draw_help(f: &mut Frame, theme: Theme) {
         ("T", "cycle theme"),
         ("a / A", "create file / directory"),
         ("R", "rename"),
+        ("x", "extract archive into a new folder"),
+        ("f", "fuzzy find files (fzf) in this directory tree"),
+        ("F / :grep text", "grep file contents (rg + fzf)"),
         (":filter text", "filter entries"),
         ("gl / :lg / <C-g>", "lazygit inside neofm (80% of screen)"),
         ("q / :q", "quit"),

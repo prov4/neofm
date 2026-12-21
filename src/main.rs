@@ -1,6 +1,8 @@
 mod app;
+mod embed;
 mod fs;
-mod lazygit;
+mod fuzzy;
+mod git;
 mod ops;
 mod pane;
 mod theme;

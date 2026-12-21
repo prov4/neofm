@@ -71,6 +71,9 @@ Press <kbd>K</kbd> (or `:help`) inside the app for the full in-app cheat sheet.
 | `T` | cycle themes (nvim, nord, dracula, gruvbox, solarized) |
 | `a` / `A` | create file / directory |
 | `R` | rename |
+| `x` | extract archive (zip/tar/tgz/...) into a new folder |
+| `f` / `:fzf` | fuzzy-find files in the directory tree with embedded fzf |
+| `F`, `:grep text` | grep file contents with rg + embedded fzf; Enter opens the match at that line |
 | `gl`, `:lg`, `<C-g>` | open lazygit inside neofm (80% of the screen) |
 | `q`, `:q` | quit |
 

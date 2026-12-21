@@ -1,6 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -17,6 +18,89 @@ pub fn remove_path(path: &Path) -> Result<()> {
         fs::remove_file(path)
     }
     .with_context(|| format!("cannot remove {}", path.display()))
+}
+
+const ARCHIVE_EXTENSIONS: &[&str] = &[
+    ".zip", ".tar", ".tgz", ".tar.gz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
+];
+
+/// Whether the file name looks like an archive we know how to extract.
+pub fn is_archive(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    ARCHIVE_EXTENSIONS.iter().any(|ext| name.ends_with(ext))
+}
+
+/// Directory name to extract into, e.g. `foo.tar.gz` -> `foo`.
+pub fn archive_stem(path: &Path) -> String {
+    let mut stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive")
+        .to_string();
+    if stem.ends_with(".tar") {
+        stem.truncate(stem.len() - 4);
+    }
+    if stem.is_empty() {
+        "archive".to_string()
+    } else {
+        stem
+    }
+}
+
+/// Pick a free destination directory for an extraction.
+pub fn unique_extract_dir(name: &str, dir: &Path) -> PathBuf {
+    let direct = dir.join(name);
+    if !direct.exists() {
+        return direct;
+    }
+    for i in 2..10_000 {
+        let candidate = dir.join(format!("{name}-{i}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    direct
+}
+
+/// Extract an archive into `dest` using the system `unzip`/`tar` tools.
+pub fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest).with_context(|| format!("cannot create {}", dest.display()))?;
+    let name = archive
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let result = if name.ends_with(".zip") {
+        Command::new("unzip")
+            .arg("-q")
+            .arg("-o")
+            .arg(archive)
+            .arg("-d")
+            .arg(dest)
+            .status()
+    } else {
+        // bsdtar and GNU tar both detect gzip/bzip2/xz/zstd from the archive.
+        Command::new("tar")
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dest)
+            .status()
+    };
+    let status = result.with_context(|| {
+        format!(
+            "cannot run extractor for {} (unzip/tar required)",
+            archive.display()
+        )
+    })?;
+    if !status.success() {
+        return Err(anyhow!("extractor failed for {}", archive.display()));
+    }
+    Ok(())
 }
 
 pub fn ensure_parent(path: &Path) -> Result<()> {
@@ -237,6 +321,24 @@ mod tests {
         undo_last(&mut undo, &mut redo).unwrap();
         assert!(copied.exists());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_helpers() {
+        assert!(is_archive(Path::new("foo.zip")));
+        assert!(is_archive(Path::new("foo.TAR.GZ")));
+        assert!(!is_archive(Path::new("foo.txt")));
+        assert_eq!(archive_stem(Path::new("foo.zip")), "foo");
+        assert_eq!(archive_stem(Path::new("foo.tar.gz")), "foo");
+        assert_eq!(archive_stem(Path::new("foo.tgz")), "foo");
+
+        let root = temp_dir("extract");
+        let first = unique_extract_dir("foo", &root);
+        assert_eq!(first.file_name().unwrap(), "foo");
+        fs::create_dir(&first).unwrap();
+        let second = unique_extract_dir("foo", &root);
+        assert_eq!(second.file_name().unwrap(), "foo-2");
         fs::remove_dir_all(root).unwrap();
     }
 
